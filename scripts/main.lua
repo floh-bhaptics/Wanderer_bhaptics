@@ -7,9 +7,9 @@
 local APP_ID  = "6b2817b0e496b30e8851f749"
 local API_KEY = "O6BQvZ7kDFAjPoNxalBv"
 
-local MOD_VERSION = "0.2.0"   -- keep in sync with the release tag (v0.2.0)
+local MOD_VERSION = "1.0.0"   -- keep in sync with the release tag (v1.0.0)
 local MOD_TAG     = "[Wanderer_bhaptics] "
-local DEBUG       = true      -- true: log hooks, effects, held things and new classes. Set to false for a release!
+local DEBUG       = false     -- true: log hooks, effects, held things and new classes. Set to false for a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
@@ -264,11 +264,17 @@ local function IsDead()
     return ran and dead == true
 end
 
+-- Where the player's head is
+local function HeadLocation(player)
+    local ran, location = pcall(function() return player:GetCameraLocation() end)
+    return ran and ToVector(location) or ActorLocation(player)
+end
+
 -- bHaptics angle of a location as seen by the player.
 -- 0 = front, counter-clockwise: 90 = left, 180 = back, 270 = right
 local function VestAngleTo(location)
     local player = Player()
-    local from = ActorLocation(player)
+    local from = player and HeadLocation(player)
     if location == nil or from == nil then return nil end
     local dx, dy = location.X - from.X, location.Y - from.Y
     if math.sqrt(dx * dx + dy * dy) < 20 then return nil end
@@ -392,7 +398,8 @@ end
 
 local function OnExplosion(Context)
     local explosion = Get(Context)
-    local at, from = ActorLocation(explosion), ActorLocation(Player())
+    local player = Player()
+    local at, from = ActorLocation(explosion), player and HeadLocation(player)
     if at == nil or from == nil then return end
     local radius = math.max(Value(explosion, "HapticMaximumDistance") or 0, EXPLOSION_RADIUS)
     Explosion(Length({ X = at.X - from.X, Y = at.Y - from.Y, Z = at.Z - from.Z }), radius)
@@ -494,7 +501,7 @@ local function LearnClass(itemObj, className)
     end)
     Debug("New thing: %s", table.concat(chain, " > "))
     if not ranged or kinds[className] == "bow" then return end
-    if #found == 0 then Log("Can't detect shots of " .. className) end
+    if #found == 0 then Debug("Can't detect shots of %s", className) end
     for _, path in ipairs(found) do
         if not registered[path] then
             HOOKS[#HOOKS + 1] = { path, OnFire }
@@ -547,11 +554,19 @@ local function Distance(a, b)
     return a and b and Length({ X = a.X - b.X, Y = a.Y - b.Y, Z = a.Z - b.Z }) or nil
 end
 
-local function OnArrowLetGo(player, side, arrow)
+-- The hand itself stays at the player's feet, only its parts move
+local function ControllerLocation(player, side)
+    local controller = Prop(Prop(player, HAND_NAMES[side]), "MotionController")
+    if controller == nil then return nil end
+    local ran, location = pcall(function() return controller:K2_GetComponentLocation() end)
+    return ran and ToVector(location) or nil
+end
+
+-- from: where the arrow was while the hand still had it
+local function OnArrowLetGo(player, side, arrow, from)
     local bow = side == "L" and "R" or "L"
     if hands[bow].kind ~= "bow" or not Settled() then return end
-    local from = ActorLocation(Prop(player, HAND_NAMES[side]))
-    local draw = Distance(from, ActorLocation(Prop(player, HAND_NAMES[bow])))
+    local draw = Distance(ControllerLocation(player, side), ControllerLocation(player, bow))
     shot = { path = arrow, from = from, draw = draw or 0, bow = bow, at = NowMs() }
 end
 
@@ -597,8 +612,11 @@ local function HandTick()
                     componentPath and " (" .. componentClass .. ")" or "")
                 if itemObj ~= nil then LearnClass(itemObj, className) end
                 hand.kind = className and kinds[className]
-                if oldKind == "arrow" and itemPath == nil then OnArrowLetGo(player, side, oldItem) end
+                if oldKind == "arrow" and itemPath == nil then
+                    OnArrowLetGo(player, side, oldItem, hand.arrowAt)
+                end
             end
+            hand.arrowAt = hand.kind == "arrow" and ActorLocation(StaticFindObject(hand.item)) or nil
             -- The player starts to climb a moment after the hand has taken the hold
             if hand.climbed == false and IsClimbing(player) then
                 hand.climbed = true
