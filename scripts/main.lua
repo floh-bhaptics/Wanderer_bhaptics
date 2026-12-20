@@ -7,7 +7,7 @@
 local APP_ID  = "6b2817b0e496b30e8851f749"
 local API_KEY = "O6BQvZ7kDFAjPoNxalBv"
 
-local MOD_VERSION = "0.1.0"   -- keep in sync with the release tag (v0.1.0)
+local MOD_VERSION = "0.2.0"   -- keep in sync with the release tag (v0.2.0)
 local MOD_TAG     = "[Wanderer_bhaptics] "
 local DEBUG       = true      -- true: log hooks, effects, held things and new classes. Set to false for a release!
 
@@ -29,18 +29,27 @@ local LAND_MIN_SPEED   = 250    -- cm/s, slower landings are ignored
 
 local CROUCH_DOWN      = 0.70   -- share of the standing head height: below = crouched
 local CROUCH_UP        = 0.82   -- above = standing again
+local CROUCH_LOWEST    = 0.30   -- nobody is that low: the player is in the air
 local CROUCH_QUIET_MS  = 1000   -- after jumping, landing, climbing, swimming
 
 local MELEE_MIN_SPEED  = 120    -- cm/s, slower hands only touch things
 local MELEE_FULL_SPEED = 500
+local MELEE_MAX_SPEED  = 3000   -- faster hands have been moved by the game
 local MELEE_PAUSE_MS   = 150
 
 local RECOIL_OFF_HAND  = 0.6    -- factor for the supporting hand
+
+-- Bow: an arrow that is let go and gets away from the hand has been shot
+local ARROW_FLIES      = 60     -- cm within the time below; a dropped arrow only falls some 20 cm
+local ARROW_CHECK_MS   = 200
+local BOW_MIN_DRAW     = 25     -- cm between the hands
+local BOW_FULL_DRAW    = 70
 
 local HAND_TICK_MS     = 50
 local STATE_TICK_MS    = 100
 local WARP_QUIET_MS    = 4000   -- after arriving: the game puts the things back into the watch
 local WARP_TIMEOUT_MS  = 120000 -- a time travel that never arrived
+local LOAD_TIMEOUT_MS  = 60000  -- the same for loading a saved game, or a part of a level
 local BACKPACK_MS      = 1500   -- the backpack stores and returns things within this time
 local TRIP_MAX_MS      = 180000 -- safety: no trip is longer than this
 
@@ -218,6 +227,7 @@ local HAND_NAMES = { L = "LeftPhoxHand", R = "RightPhoxHand" }
 local playerPath = nil
 local hands      = { L = {}, R = {} }   -- path, item, class, component, fixed
 local warpingAt  = nil                  -- time the current time travel began
+local loadingAt  = nil                  -- time the game began to load (also for the main menu)
 local arrivedAt  = NONE
 local movedAt    = NONE                 -- last time the player was not just standing around
 
@@ -234,9 +244,10 @@ end
 
 local function IsWarping()
     return warpingAt ~= nil and NowMs() - warpingAt < WARP_TIMEOUT_MS
+        or loadingAt ~= nil and NowMs() - loadingAt < LOAD_TIMEOUT_MS
 end
 
--- Not during a time travel and not right after it
+-- Not during a time travel or while loading, and not right after it
 local function Settled()
     return not IsWarping() and NowMs() - arrivedAt > WARP_QUIET_MS
 end
@@ -287,6 +298,22 @@ local function Report(name)
         local value = Get(first)
         Debug("Game: %s%s", name, (type(value) == "number" or type(value) == "boolean") and " " .. tostring(value) or "")
     end
+end
+
+-- EPhoxTravelType: 2 = time travel (see above), 3 = loading a saved game, the menu or the next
+-- part of a level. The game fills or empties the watch and moves the player meanwhile.
+local TRAVEL_LOADING = 3
+
+local function OnEnterTravel(Context, TravelType)
+    local kind = Get(TravelType)
+    Debug("Game: enter travel mode %s", tostring(kind))
+    if kind == TRAVEL_LOADING then loadingAt = NowMs() end
+end
+
+local function OnExitTravel(Context, TravelType)
+    local kind = Get(TravelType)
+    Debug("Game: exit travel mode %s", tostring(kind))
+    if kind == TRAVEL_LOADING then loadingAt, arrivedAt = nil, NowMs() end
 end
 
 local function OnTeleport()
@@ -382,8 +409,10 @@ end
 -- Every hook is registered only once: UE4SS 4 finds hooks by the function's name,
 -- so they keep working when the class is loaded again.
 
+local HOOKS      = {}   -- { path, callback }, filled below
 local registered = {}   -- path -> true
-local failed     = {}   -- path -> true
+local failed     = {}   -- path -> how often it failed. A class that is still loading can't be hooked yet.
+local MAX_TRIES  = 15
 
 -- Errors in a callback are logged once. Never returns a value, because UE4SS
 -- would use it as the return value of the hooked function.
@@ -395,14 +424,16 @@ local function Safe(path, callback)
 end
 
 local function Hook(path, callback)
-    if registered[path] or failed[path] then return false end
+    if registered[path] or (failed[path] or 0) >= MAX_TRIES then return false end
     local ran, err = pcall(RegisterHook, path, Safe(path, callback))
     if ran then
         registered[path] = true
         Debug("Hooked %s", path)
     else
-        failed[path] = true
-        Log("Hook failed: " .. path .. " (" .. tostring(err) .. ")")
+        failed[path] = (failed[path] or 0) + 1
+        if failed[path] == MAX_TRIES then
+            Log("Hook failed: " .. path .. " (" .. tostring(err):match("^[^\r\n]*") .. ")")
+        end
     end
     return ran
 end
@@ -439,7 +470,9 @@ end
 
 -- Every weapon can have its own OnFire. They are hooked when the player takes one for
 -- the first time, so this also works for weapons that nobody has listed here.
+-- The bow doesn't have that function, see BowTick.
 local knownClasses = {}
+local kinds = {}            -- class name -> "bow" or "arrow"
 local function LearnClass(itemObj, className)
     if className == nil or knownClasses[className] then return end
     knownClasses[className] = true
@@ -451,6 +484,8 @@ local function LearnClass(itemObj, className)
             local path = PathOf(class)
             chain[#chain + 1] = ShortName(path)
             if path == "/Script/Wanderer.PhoxRangedWeapon" then ranged = true end
+            if path == "/Script/Wanderer.PhoxBow" then kinds[className] = "bow" end
+            if ShortName(path):find("Arrow", 1, true) then kinds[className] = kinds[className] or "arrow" end
             if path:sub(1, 8) ~= "/Script/" and IsValid(StaticFindObject(path .. ":OnFire")) then
                 found[#found + 1] = path .. ":OnFire"
             end
@@ -458,9 +493,14 @@ local function LearnClass(itemObj, className)
         end
     end)
     Debug("New thing: %s", table.concat(chain, " > "))
-    if not ranged then return end
+    if not ranged or kinds[className] == "bow" then return end
     if #found == 0 then Log("Can't detect shots of " .. className) end
-    for _, path in ipairs(found) do Hook(path, OnFire) end
+    for _, path in ipairs(found) do
+        if not registered[path] then
+            HOOKS[#HOOKS + 1] = { path, OnFire }
+            Hook(path, OnFire)
+        end
+    end
 end
 
 local function HandSpeed(handObj)
@@ -474,6 +514,7 @@ local function MeleeHit(handObj, source, force)
     local side = SideOfHand(handObj)
     if side == nil or not Settled() then return end
     local speed = HandSpeed(handObj)
+    if speed ~= nil and speed > MELEE_MAX_SPEED then return end
     local slow = speed ~= nil and speed < MELEE_MIN_SPEED
     if Throttled((slow and "Touch" or "Melee") .. side, slow and 1000 or MELEE_PAUSE_MS) then return end
     Debug("Hit %s: %s with %s, force %s, hand %s cm/s", side, source, ShortName(hands[side].item),
@@ -498,6 +539,41 @@ local function IsClimbing(player)
     return Value(player, "bIsClimbing") == true
 end
 
+-- ─── Bow ──────────────────────────────────────────────────────────────────────
+
+local shot = nil            -- the arrow that has just been let go: path, from, draw, bow, at
+
+local function Distance(a, b)
+    return a and b and Length({ X = a.X - b.X, Y = a.Y - b.Y, Z = a.Z - b.Z }) or nil
+end
+
+local function OnArrowLetGo(player, side, arrow)
+    local bow = side == "L" and "R" or "L"
+    if hands[bow].kind ~= "bow" or not Settled() then return end
+    local from = ActorLocation(Prop(player, HAND_NAMES[side]))
+    local draw = Distance(from, ActorLocation(Prop(player, HAND_NAMES[bow])))
+    shot = { path = arrow, from = from, draw = draw or 0, bow = bow, at = NowMs() }
+end
+
+local function BowTick()
+    if shot == nil then return end
+    local arrow = ActorLocation(StaticFindObject(shot.path))
+    local way, time = Distance(arrow, shot.from), NowMs() - shot.at
+    local drawn = shot.draw >= BOW_MIN_DRAW
+    local flies = way ~= nil and way >= ARROW_FLIES + (drawn and 0 or ARROW_FLIES)
+    -- The arrow is gone, or hasn't even fallen: the game has shot another one instead
+    local replaced = drawn and (way == nil or time >= ARROW_CHECK_MS and way < 5)
+    if hands.L.item == shot.path or hands.R.item == shot.path then flies, replaced, time = false, false, ARROW_CHECK_MS end
+    if not flies and not replaced and time < ARROW_CHECK_MS then return end
+    Debug("Arrow let go: %s, %s cm after %.0f ms, hands %.0f cm apart", (flies or replaced) and "shot" or "dropped",
+        way and string.format("%.0f", way) or "gone", time, shot.draw)
+    if flies or replaced then
+        local share = Clamp((shot.draw - BOW_MIN_DRAW) / (BOW_FULL_DRAW - BOW_MIN_DRAW), 0, 1)
+        Effect("Bow_Release_" .. shot.bow, 0.5 + 0.5 * share)
+    end
+    shot = nil
+end
+
 local function HandTick()
     local player = Player()
     if player == nil then return end
@@ -513,12 +589,15 @@ local function HandTick()
                 local itemObj
                 if component ~= nil then pcall(function() itemObj = component:GetOwner() end) end
                 local className, itemPath = NameOf(itemObj)
+                local oldKind, oldItem = hand.kind, hand.item
                 hand.item = itemPath
                 hand.fixed = componentPath ~= nil and componentClass:find("Movable", 1, true) == nil
                 hand.climbed = componentPath == nil or not hand.fixed
                 Debug("Hand %s: %s%s", side, componentPath and ShortName(itemPath) or "empty",
                     componentPath and " (" .. componentClass .. ")" or "")
                 if itemObj ~= nil then LearnClass(itemObj, className) end
+                hand.kind = className and kinds[className]
+                if oldKind == "arrow" and itemPath == nil then OnArrowLetGo(player, side, oldItem) end
             end
             -- The player starts to climb a moment after the hand has taken the hold
             if hand.climbed == false and IsClimbing(player) then
@@ -527,6 +606,7 @@ local function HandTick()
             end
         end
     end
+    BowTick()
 end
 
 -- ─── Movement ─────────────────────────────────────────────────────────────────
@@ -561,6 +641,9 @@ local function CrouchTick(player)
     local height
     pcall(function() height = player:GetCameraLocation().Z - player:GetPhysicsPawnLocation().Z end)
     if type(height) ~= "number" or height < 20 or height > 260 then return end
+    -- EPlayerMovementStates, 4 = falling
+    local state = Value(player, "MovementState")
+    if type(state) == "number" and math.floor(state) & 4 ~= 0 then movedAt = NowMs() end
     if NowMs() - movedAt < CROUCH_QUIET_MS then return end
     local steady = math.abs(height - lastHeight) < 5
     lastHeight = height
@@ -570,6 +653,7 @@ local function CrouchTick(player)
     end
     if standing == nil then return end
     local share = height / standing
+    if share < CROUCH_LOWEST then return end
     if not crouched and share < CROUCH_DOWN then
         crouched = true
         Debug("Crouched at %.0f of %.0f cm, game value %s", height, standing, tostring(Value(player, "PlayerCrouch")))
@@ -642,14 +726,28 @@ end
 
 -- ─── Watch and backpack ───────────────────────────────────────────────────────
 
-local backpackAt = NONE
+local backpackAt = { L = NONE, R = NONE }       -- time each hand has used the backpack
+local slotSide   = { [3] = "R", [7] = "L" }     -- slots that the backpack uses for each shoulder
 local slots      = nil      -- what is in the slots of the watch, nil = not known yet
 local artefact   = nil      -- what is in the bottom of the watch: path, false = nothing, nil = not known yet
 local attached   = nil      -- the watch is in its socket
 
-local function OnBackpack()
-    backpackAt = NowMs()
-    Debug("Backpack used")
+local function OnBackpack(Context, Hand, Item, Pocket)
+    local side = SideOfHand(Get(Hand))
+    Debug("Backpack used, hand %s, pocket %s", tostring(side), tostring(Get(Pocket)))
+    if side ~= nil then backpackAt[side] = NowMs() end
+end
+
+-- Hand that has just used the backpack, nil if it wasn't the backpack
+local function BackpackSide(slot, ms)
+    local now = NowMs()
+    local left, right = now - backpackAt.L < ms, now - backpackAt.R < ms
+    if left and right then
+        return slot and slotSide[slot] or (backpackAt.L > backpackAt.R and "L" or "R")
+    end
+    local side = left and "L" or right and "R" or nil
+    if side ~= nil and slot ~= nil then slotSide[slot] = side end
+    return side
 end
 
 local function ArtefactIn(source)
@@ -670,8 +768,20 @@ local function OnWatchButton()
     if not IsWarping() and not Throttled("WatchButton", 500) then Effect("WatchButton") end
 end
 
-local function OnShard()
-    if not Throttled("Shard", 300) then Effect("Shard") end
+-- Things that don't need a slot: shards (the game calls them TEDS), but also ammo
+local function OnResource(Context, Item)
+    local name = ShortName(PathOf(Get(Item)))
+    Debug("Resource: %s", name)
+    if not Settled() or Throttled("Resource", 300) then return end
+    if name == "nothing" or name:find("TEDS", 1, true) then
+        Effect("Shard")
+        return
+    end
+    -- The game tells about the backpack right after this
+    ExecuteInGameThreadWithDelay(50, function()
+        local side = BackpackSide(nil, 300)
+        Effect(side and "BackpackStore_" .. side or "WatchStore")
+    end)
 end
 
 local function SlotItem(slot)
@@ -689,18 +799,19 @@ local function WatchTick(player)
         end)
     end
     if ran then
-        local stored, taken
+        local stored, taken, slot
         for i, item in ipairs(new) do
             local old = slots and slots[i]
             if old ~= nil and old ~= item then
                 if item then stored = item else taken = old end
+                slot = i
                 Debug("Slot %d: %s -> %s", i, ShortName(old or nil), ShortName(item or nil))
             end
         end
         slots = new
         if (stored or taken) and Settled() then
-            local where = NowMs() - backpackAt < BACKPACK_MS and "Backpack" or "Watch"
-            local what = where .. (stored and "Store" or "Take")
+            local side = BackpackSide(slot, BACKPACK_MS)
+            local what = (side and "Backpack" or "Watch") .. (stored and "Store" or "Take") .. (side and "_" .. side or "")
             if not Throttled(what, 300) then Effect(what) end
         end
     end
@@ -744,13 +855,13 @@ local FACE   = GAME .. "NPC/Watch/BP_WatchFace.BP_WatchFace_C:"
 local ABSORB = GAME .. "NPC/Watch/HUD/Holster/"
 local TRIP   = GAME .. "GameplayCues/Player/GC_Player_Tripping.GC_Player_Tripping_C:"
 
-local HOOKS = {
+HOOKS = {
     -- Time travel
     { PLAYER .. "OnWarpInitiated",                      OnWarpInitiated },
     { PLAYER .. "OnWarpedToDestination",                OnWarped },
     { PLAYER .. "OnWarpReadyToLevelTravel",             Report("ready to travel") },
-    { PLAYER .. "EnterTravelMode",                      Report("enter travel mode") },
-    { PLAYER .. "ExitTravelMode",                       Report("exit travel mode") },
+    { PLAYER .. "EnterTravelMode",                      OnEnterTravel },
+    { PLAYER .. "ExitTravelMode",                       OnExitTravel },
     { PLAYER .. "OnDesyncInitiated",                    Report("desync begins") },
     { PLAYER .. "OnDesycned",                           Report("desynced") },     -- the game's own typo
     { PLAYER .. "OnResynced",                           Report("resynced") },
@@ -791,8 +902,8 @@ local HOOKS = {
     { DISK .. "OnStartWarpCharge",                      Report("warp charge begins, home:") },
     { DISK .. "OnWarpChargeComplete",                   Report("warp charge complete, home:") },
     { DISK .. "ReleasedWarpItem",                       Report("artefact let go") },
-    { ABSORB .. "BP_AbsorbItem.BP_AbsorbItem_C:AddResource", OnShard },
-    { ABSORB .. "BPC_ItemAbsorbPoint.BPC_ItemAbsorbPoint_C:AddResource", OnShard },
+    { ABSORB .. "BP_AbsorbItem.BP_AbsorbItem_C:AddResource", OnResource },
+    { ABSORB .. "BPC_ItemAbsorbPoint.BPC_ItemAbsorbPoint_C:AddResource", OnResource },
     { GAME .. "NPC/Watch/Dashboard/Hub/Inventory/Backpack/BP_Backpack.BP_Backpack_C:SwitchItem", OnBackpack },
 }
 
@@ -800,7 +911,7 @@ local function RegisterAvailableHooks()
     local added = 0
     for _, entry in ipairs(HOOKS) do
         local path, callback = entry[1], entry[2]
-        if not registered[path] and not failed[path] and IsValid(StaticFindObject(path)) then
+        if not registered[path] and (failed[path] or 0) < MAX_TRIES and IsValid(StaticFindObject(path)) then
             if Hook(path, callback) then added = added + 1 end
         end
     end
@@ -814,28 +925,32 @@ local function RegisterAvailableHooks()
 end
 
 -- ─── New classes (log only) ───────────────────────────────────────────────────
--- Lists the game's blueprints that are new in this level, to find more effects.
+-- Lists the kinds of things that show up in the level, to find more effects.
 
-local seenClasses = {}
-local scannedFor  = nil     -- arrival that has been scanned already
+local seenClasses = {}      -- address -> true
+local nextScan    = 0
 
 local function ScanClasses()
-    if not DEBUG or not Settled() or scannedFor == arrivedAt then return end
-    scannedFor = arrivedAt
+    if not DEBUG or IsWarping() or NowMs() < nextScan then return end
     local start, new = NowMs(), {}
-    for _, class in ipairs(FindAllOf("BlueprintGeneratedClass") or {}) do
-        local path = PathOf(class)
-        local short = path and path:sub(1, #GAME) == GAME and path:sub(#GAME + 1):match("^(.*)%.")
-        if short and not seenClasses[short] then
-            seenClasses[short] = true
-            new[#new + 1] = short
-        end
+    for _, actor in ipairs(FindAllOf("Actor") or {}) do
+        pcall(function()
+            local class = actor:GetClass()
+            local address = class:GetAddress()
+            if seenClasses[address] then return end
+            seenClasses[address] = true
+            local name = ShortName(PathOf(class))
+            if name:find("_C$") then new[#new + 1] = name end
+        end)
     end
     table.sort(new)
     for i = 1, #new, 8 do
         Log("New classes: " .. table.concat(new, ", ", i, math.min(i + 7, #new)))
     end
-    Debug("%d new classes, search took %.0f ms", #new, NowMs() - start)
+    local time = NowMs() - start
+    if #new > 0 then Debug("%d new classes, search took %.0f ms", #new, time) end
+    -- Less often if it takes long enough to be noticed
+    nextScan = NowMs() + (time > 8 and 30000 or 5000)
 end
 
 -- ─── Loops ────────────────────────────────────────────────────────────────────
@@ -847,7 +962,7 @@ local function UpdatePlayer()
 
     playerPath = path
     hands = { L = {}, R = {} }
-    warpingAt, arrivedAt, tripping = nil, NowMs(), nil
+    warpingAt, loadingAt, arrivedAt, tripping, shot = nil, nil, NowMs(), nil, nil
     slots, artefact, attached = nil, nil, nil
     standing, crouched, underwater, drowning = nil, false, nil, false
     if path == nil then

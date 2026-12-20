@@ -17,6 +17,6 @@ If the game crashes, open `Wanderer\Binaries\Win64\ue4ss\Mods\mods.txt` and set 
 - **Damage:** directional hits, electrocution, drowning, death
 - **Health:** heartbeat at low health
 - **Explosions nearby**
-- **Weapons:** gun recoil, melee hits
+- **Weapons:** gun recoil, bow shots, melee hits
 - **Movement:** jumping, landing, crouching, climbing, teleporting
 - **Hallucinations**
