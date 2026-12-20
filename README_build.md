@@ -25,7 +25,7 @@ Information for developers. To install the mod, see [README.md](README.md).
 | `explosionnearby` | Explosion within 30 m | 1.0 – 0.3 by distance |
 | `recoil_l`, `recoil_r` | Gun or other ranged weapon fired | 0.6 for the supporting hand |
 | `bow_release_l`, `bow_release_r` | Arrow shot, hand that holds the bow | 0.5 – 1.0 by draw |
-| `meleehit_l`, `meleehit_r` | Thing in the hand, or the hand itself, hits something | 0.4 – 1.0 by hand speed |
+| `meleehit_l`, `meleehit_r` | Thing in the hand, or the hand itself, hits something | 0.1 at 120 cm/s – 1.0 from 500 cm/s hand speed |
 | `jump` | Jump | |
 | `land` | Landing faster than 250 cm/s | |
 | `crouch`, `uncrouch` | Crouching down, standing up again (button or for real) | |

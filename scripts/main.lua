@@ -7,7 +7,7 @@
 local APP_ID  = "6b2817b0e496b30e8851f749"
 local API_KEY = "O6BQvZ7kDFAjPoNxalBv"
 
-local MOD_VERSION = "1.0.0"   -- keep in sync with the release tag (v1.0.0)
+local MOD_VERSION = "1.0.1"   -- keep in sync with the release tag (v1.0.1)
 local MOD_TAG     = "[Wanderer_bhaptics] "
 local DEBUG       = false     -- true: log hooks, effects, held things and new classes. Set to false for a release!
 
@@ -34,6 +34,7 @@ local CROUCH_QUIET_MS  = 1000   -- after jumping, landing, climbing, swimming
 
 local MELEE_MIN_SPEED  = 120    -- cm/s, slower hands only touch things
 local MELEE_FULL_SPEED = 500
+local MELEE_MIN_INTENSITY = 0.1  -- at MELEE_MIN_SPEED, rising to 1.0 at MELEE_FULL_SPEED
 local MELEE_MAX_SPEED  = 3000   -- faster hands have been moved by the game
 local MELEE_PAUSE_MS   = 150
 
@@ -528,7 +529,7 @@ local function MeleeHit(handObj, source, force)
         type(force) == "number" and string.format("%.0f", force) or "?", speed and string.format("%.0f", speed) or "?")
     if slow then return end
     local share = speed and Clamp((speed - MELEE_MIN_SPEED) / (MELEE_FULL_SPEED - MELEE_MIN_SPEED), 0, 1) or 0.5
-    Effect("MeleeHit_" .. side, 0.4 + 0.6 * share)
+    Effect("MeleeHit_" .. side, MELEE_MIN_INTENSITY + (1 - MELEE_MIN_INTENSITY) * share)
 end
 
 local function OnItemImpact(Context, Force)
